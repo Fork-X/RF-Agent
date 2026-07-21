@@ -33,6 +33,7 @@ ENV/
 
 # Project specific
 .env
+.worktrees/
 .sessions/
 .memory/
 .logs/
