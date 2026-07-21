@@ -1,12 +1,14 @@
 # RF-Agent Harness 基础能力优化技术方案
 
-> 状态：Proposed，等待方案复核后进入实现
+> 状态：Approved（2026-07-21），允许生成实施计划；代码仍按 P0 逐项复核后执行
 >
 > 基线提交：`aa6eac5fb08164416ec6264f847e0f5e7b867e81`
 >
 > 集成分支：`codex/harness-foundation`
 >
 > 维护方式：本文件是 P0/P1 基础改造的单一事实源；仅集成窗口更新状态
+>
+> 业界校准：[`docs/research/2026-07-21-industry-agent-harness-patterns.md`](../../research/2026-07-21-industry-agent-harness-patterns.md)
 
 ## 1. 结论先行
 
@@ -47,7 +49,15 @@ RunRequest
 
 ## 3. 设计原则与边界
 
-### 3.1 第一性原理
+### 3.1 已确认的硬约束
+
+1. **功能完整性优先**：重构前先用 characterization tests 锁定现有可用行为；未经本文件明确批准，不删除能力、不改变默认用户体验。
+2. **参考业界，不照搬框架**：只吸收官方实现中已经证明有价值的运行契约、guardrails、session、trace 和 durable execution 原则；不因“业内常见”引入当前没有需求的层。
+3. **第一性原理**：每项设计从本项目真实失败模式出发，能够说明它保护了哪个不变量。
+4. **少即是多**：新增 module、interface、adapter 或依赖前必须通过删除测试——删除它以后，复杂度是否会重新散落到多个调用方。
+5. **兼容性变化必须显式**：安全收紧、存储迁移或公开 interface 改动必须在实施计划中列出旧行为、新行为和迁移方式。
+
+### 3.2 第一性原理
 
 - **一个运行入口**：CLI、父 Agent 和子 Agent 最终都调用同一个运行接口。
 - **一个工具执行入口**：策略校验、执行、错误归一化和 Trace 不能分散在每个工具中。
@@ -57,7 +67,7 @@ RunRequest
 - **真实变化才建立 seam**：LLM 已有多个实现，保留统一 interface；文件存储目前只有一种实现，直接注入根路径，不新增空洞的 Repository 抽象。
 - **测试穿过正式 interface**：不以测试便利为由暴露内部状态。
 
-### 3.2 本轮非目标
+### 3.3 本轮非目标
 
 - 不接入 LangGraph、OpenAI Agents SDK 或其他外部运行框架。
 - 不实现评测集、Judge、版本对比和回归评分。
@@ -65,6 +75,20 @@ RunRequest
 - 不实现多机调度、分布式 Trace、数据库存储或 Web UI。
 - 不把无状态子 Agent 改成长期驻留 Agent，除非后续有数据证明创建成本是瓶颈。
 - 不实现工具 DAG、并发调度、文件缓存和向量检索。
+
+### 3.4 业界设计校准
+
+只采纳能够保护当前闭环的运行时不变量：
+
+| 官方设计 | 本项目采纳 | 本项目暂不采纳 |
+|---|---|---|
+| Anthropic：简单、可组合的 Agent loop 与清晰 ACI | 有界循环、明确停止条件、工具 interface 优先于 Prompt 约束 | 为框架完整性增加编排层 |
+| OpenAI Agents SDK：结构化 RunResult、工具 guardrails、trace/span lineage | 单一运行结果、执行前 guardrail、run/parent 关联 | handoff、托管 tracing、框架级 orchestration |
+| LangGraph：thread/checkpoint/store 生命周期分离，可恢复执行必须处理重放 | 区分 run/session/memory 身份；为将来重放保留稳定 tool_call_id | 数据库 checkpoint、图执行、跨进程恢复 |
+
+当前 Coding/Daily 是 **agents-as-tools**：子 Agent 只完成委派任务并把结果交还主 Agent，主 Agent 保留最终回答权。P0 不引入 handoff 语义。
+
+“少即是多”的删除测试落实为：P0 只新增两个稳定数据契约 module（run types、tool result types），运行循环仍由 `Agent` 实现；只有策略散落已被复现时才在 P0-02 抽出 `ToolExecutor`。
 
 ## 4. 当前基线
 
@@ -102,6 +126,31 @@ RunRequest
 
 这些复现只调用纯本地实现，没有执行危险命令或访问用户数据。
 
+### 4.4 功能完整性兼容矩阵
+
+每个 P0 worktree 都必须声明它影响下表中的哪些能力，并提供对应回归证据：
+
+| 能力域 | 当前必须保留的行为 | P0 允许的变化 |
+|---|---|---|
+| Agent Loop | 直接文本回答；单个和多个 tool calls；同步/异步工具；多轮迭代；最大迭代保护；ESC 中断 | `Agent.run()` 改为结构化结果，但 CLI 最终文本体验保持一致 |
+| Multi-Agent | 主 Agent 可路由 Coding/Daily；子 Agent 保持无状态隔离；用户原始任务可传递；结果返回主 Agent | 增加 run/session/parent lineage；不增加新的 Agent 层级 |
+| LLM Provider | DashScope、Kimi、Kimi Code/Anthropic、OpenAI 配置和运行路径；provider 切换；重试和取消 | 统一类型和错误契约；不删除 provider |
+| Tool | 现有文件、代码、命令、浏览器、系统、搜索和 Memory 工具仍可按所属 Agent 使用 | Plan 模式执行时强制；越界拒绝；`PRIVILEGED` 工具增加明确确认 |
+| Skill | SKILL.md 扫描、tag 过滤、自动触发、手动激活、优先级排序、`/skills` 查看 | 修复错误元数据和生命周期；不删除现有 Skill 内容 |
+| Context | 历史消息保留；达到阈值时压缩；保留最近消息；压缩回调仍可触发 Life Memory | 压缩边界改为完整交互组；无效消息历史显式失败 |
+| Memory | Core/Life 两层文件；recall/update/consolidate；压缩时自动沉淀 | 统一真实根目录、原子写、schema 校验；旧数据可迁移 |
+| Session | 按工作目录恢复和保存；`/clear` 归档；跨启动恢复 | 在兼容默认 session 的基础上增加显式 session_id；损坏文件不再静默当作空会话 |
+| CLI | `/help`、`/clear`、`/history`、`/tools`、`/skills`、`/plan`、`/exec`、`/provider`、`/exit`；token 展示 | 只适配结构化 RunResult 和后续 session 参数，不删除命令 |
+| Trace/Log | 运行、LLM 和工具过程仍可排查；普通日志不阻断主流程 | Trace 改为 per-run、默认元数据和脱敏；故障可观察 |
+
+显式批准的基础行为变化只有三类：
+
+1. 公开运行 interface 从“字符串或异常”收敛为 `RunResult`，由 CLI adapter 保持面向用户的文本输出。
+2. 高风险工具从默认直接执行收紧为策略拒绝或人工确认。
+3. 损坏或不兼容的持久化数据从“静默当作空数据”改为“保留现场并报告错误”。
+
+除此之外的行为变化均视为回归，必须停止合并并回到设计评审。
+
 ## 5. 待处理问题总表
 
 状态约定：`OPEN` 未开始，`IN_PROGRESS` 进行中，`DONE` 已满足验收标准，`DEFERRED` 明确暂缓。
@@ -131,6 +180,7 @@ RunRequest
 | P1-07 | OPEN | 文档与实现漂移：旧 TODO 中部分方案已经落地，部分路径和迭代数过时；Daily Agent 文档列出的工具与代码不一致 | 完成 P0 后同步 README/architecture；旧 TODO 增加 superseded 状态或归档索引 |
 | P1-08 | OPEN | 多 Session 缺少 CLI 选择和显式命名体验 | 在 P0 存储隔离之上增加最小 `--session` / `/session` 交互，不做复杂会话管理 UI |
 | P1-09 | OPEN | 系统工具、网络工具的权限粒度只有 readonly 布尔值 | 根据真实工具需求扩展最小 policy；没有第二种策略前不建立插件式策略框架 |
+| P1-10 | OPEN | 当前 ESC 只能终止本次运行；没有持久化 checkpoint、pending action 或副作用重放规则 | 仅在真实长任务暂停/恢复需求出现后，设计 durable resume、幂等工具调用、超时和取消语义 |
 
 ### 5.3 明确暂缓的优化
 
@@ -214,7 +264,9 @@ class RunResult:
 - `session_id` 表示会话归属，父子 Agent 可以共享 session_id。
 - 子 Agent 必须携带 `parent_run_id`，形成可查询调用树。
 - `workspace_root` 在运行开始时 canonicalize，运行中不可改变。
-- `RunStatus` 至少区分 `COMPLETED / FAILED / INTERRUPTED / MAX_ITERATIONS`。
+- `RunStatus` 区分 `COMPLETED / FAILED / INTERRUPTED / MAX_ITERATIONS`；其中 P0 的 `INTERRUPTED` 仅表示“本次运行已终止，调用者必须重新发起”，不承诺暂停后恢复。
+- 每次运行只产生一个终态；工具失败可以作为结构化 observation 交回模型恢复，不自动把整次 run 判定为失败。
+- P0 不暴露名不副实的 `pending_actions`；只有 P1-10 同时实现 checkpoint、恢复入口和副作用幂等语义时才增加。
 - CLI 只负责把 `RunResult` 格式化给用户，不参与运行状态判断。
 
 ### 7.2 ToolExecutor 深模块
@@ -222,7 +274,8 @@ class RunResult:
 所有工具，无论来自主 Agent、Coding Agent 还是 Daily Agent，都必须走：
 
 ```text
-lookup -> validate arguments -> authorize -> execute -> normalize result -> trace
+lookup -> validate arguments -> authorize -> approve if needed
+       -> re-authorize -> execute -> normalize result -> trace
 ```
 
 它只暴露一个 interface：
@@ -245,6 +298,7 @@ await executor.execute(tool_call, run_context) -> ToolExecutionResult
 4. shell 字符串黑名单只保留为附加拒绝规则，不能作为授权依据。
 5. P0 禁止无人管理的 background 进程；需要时后续设计显式 process handle。
 6. 所有拒绝都返回结构化 `POLICY_DENIED`，同时进入 Trace。
+7. 人工确认只表达意图，不替代 policy；等待确认后必须用最终参数和当前上下文重新授权。
 
 ### 7.3 Per-run Trace
 
@@ -263,6 +317,8 @@ trace.event("run_started", ...)
 - `tool_requested`
 - `tool_completed` / `tool_denied`
 - `run_completed` / `run_failed` / `run_interrupted`
+
+身份映射固定为：`run_id == trace_id`；`session_id` 作为同一会话的 group identity；`parent_run_id` 作为父 trace/span identity。P0 不再额外生成第二套难以关联的 trace 标识。
 
 默认只记录：模型、消息角色与长度、工具名、耗时、状态、token usage、error code。完整 prompt、工具参数和工具结果必须显式开启，并经过统一脱敏；API key、authorization、cookie、token、private key 等键永不明文记录。
 
@@ -313,7 +369,8 @@ P0 不急于抽出新的 Conversation 类，先在现有 runtime 内建立并测
 - 建立 `RunRequest / RunContext / RunResult` 和结构化错误。
 - 用 Fake LLM 覆盖：直接回答、单工具、多轮工具、工具失败、中断、最大迭代。
 - 更新 CLI 和父子 Agent 调用方，不长期保留双 interface。
-- 验收：调用者无需解析文本即可判断运行状态；原有用户输出行为保持可用。
+- 明确当前 Coding/Daily 为 agents-as-tools；子 run 共享 session_id、使用独立 run_id 并携带 parent_run_id。
+- 验收：调用者无需解析文本即可判断运行状态；每次运行只有一个终态；主 Agent 保留最终回答权；原有用户输出行为保持可用。
 
 ### P0-02：工具策略与工作区安全
 
@@ -377,7 +434,8 @@ P1 只在全部 P0 验收后开始：
 3. `P1-03`：模型感知的上下文预算和请求前压缩。
 4. `P1-04`：Memory 检索与整合结果校验。
 5. `P1-08/P1-09`：Session 最小交互和按真实需求细化权限。
-6. `P1-07`：清理文档漂移、标记旧 TODO 状态。
+6. `P1-10`：有真实长任务需求后再补 durable resume、幂等、超时和取消。
+7. `P1-07`：清理文档漂移、标记旧 TODO 状态。
 
 P1 完成后再为 Eval/资金安全方向做独立设计评审。
 
